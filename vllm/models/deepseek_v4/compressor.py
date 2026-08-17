@@ -61,6 +61,25 @@ def _get_c128_boundary(metadata: CommonAttentionMetadata) -> bool | None:
     )
 
 
+def _quantize_pcp_compressor_state_fp8(
+    state: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize compressor state to E4M3 with one scale per token."""
+    fp8_dtype = torch.float8_e4m3fn
+    fp8_max = torch.finfo(fp8_dtype).max
+    absmax = state.abs().amax(dim=-1, keepdim=True)
+    scale = torch.where(absmax > 0, absmax / fp8_max, torch.ones_like(absmax))
+    quantized = (state / scale).clamp(min=-fp8_max, max=fp8_max).to(fp8_dtype)
+    return quantized.view(torch.uint8), scale
+
+
+def _dequantize_pcp_compressor_state_fp8(
+    state: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """Restore an E4M3 compressor state transported as raw bytes."""
+    return state.view(torch.float8_e4m3fn).float() * scale
+
+
 class CompressorBackend(AttentionBackend):
     def __init__(self):
         super().__init__()
@@ -362,9 +381,7 @@ class DeepseekCompressor(nn.Module):
         slot_mapping = state_metadata.slot_mapping
         block_table = state_metadata.block_table
         block_size = state_metadata.block_size
-        pcp_world_size = (
-            self.vllm_config.parallel_config.prefill_context_parallel_size
-        )
+        pcp_world_size = self.vllm_config.parallel_config.prefill_context_parallel_size
         local_num_tokens = kv.shape[0]
 
         if pcp_world_size > 1:
@@ -386,23 +403,39 @@ class DeepseekCompressor(nn.Module):
             comm_dtype_name = os.getenv(
                 "DSV4_PCP_COMPRESSOR_COMM_DTYPE", "fp32"
             ).lower()
-            if comm_dtype_name not in {"fp32", "bf16"}:
+            if comm_dtype_name not in {"fp32", "bf16", "fp8"}:
                 raise ValueError(
-                    "DSV4_PCP_COMPRESSOR_COMM_DTYPE must be fp32 or bf16, "
+                    "DSV4_PCP_COMPRESSOR_COMM_DTYPE must be fp32, bf16, or fp8, "
                     f"got {comm_dtype_name!r}"
                 )
             state_for_comm = torch.cat((kv, score), dim=-1)
-            if comm_dtype_name == "bf16":
+            state_scale_for_comm = None
+            if comm_dtype_name == "fp8":
+                state_for_comm, state_scale_for_comm = (
+                    _quantize_pcp_compressor_state_fp8(state_for_comm)
+                )
+            elif comm_dtype_name == "bf16":
                 state_for_comm = state_for_comm.to(torch.bfloat16)
             metadata_for_comm = torch.stack(
                 (positions, token_to_req_indices.to(torch.int64)), dim=-1
             )
+            comm_inputs = (
+                (state_for_comm, state_scale_for_comm, metadata_for_comm)
+                if state_scale_for_comm is not None
+                else (state_for_comm, metadata_for_comm)
+            )
             cache_inputs, slot_mapping = _gather_prefill_cache_inputs(
-                (state_for_comm, metadata_for_comm),
+                comm_inputs,
                 slot_mapping,
                 state_metadata.num_decode_tokens,
             )
-            gathered_state, gathered_metadata = cache_inputs
+            if state_scale_for_comm is not None:
+                gathered_state, gathered_scale, gathered_metadata = cache_inputs
+                gathered_state = _dequantize_pcp_compressor_state_fp8(
+                    gathered_state, gathered_scale
+                )
+            else:
+                gathered_state, gathered_metadata = cache_inputs
             if gathered_state.dtype != torch.float32:
                 gathered_state = gathered_state.float()
             kv, score = gathered_state.split(

@@ -51,6 +51,19 @@ export VLLM_DEEPEP_V2_MXFP8_DISPATCH=1
 export VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION=1
 ```
 
+The compressor state exchanged between PCP ranks uses FP32 by default. It can
+be transported as BF16, or as dynamically scaled FP8 E4M3, to reduce the PCP
+collective payload:
+
+```bash
+export DSV4_PCP_COMPRESSOR_COMM_DTYPE=fp8
+```
+
+The FP8 path uses one FP32 scale per token and transports the E4M3 values as
+raw bytes. This approximately halves the state payload relative to BF16. It is
+opt-in because the quantization can affect model accuracy; deployments should
+run their normal accuracy evaluation before enabling it.
+
 The implementation has also been exercised with `TP=1, PCP=8, DP=1, EP=8`.
 
 ## Limitations
@@ -60,8 +73,8 @@ The implementation has also been exercised with `TP=1, PCP=8, DP=1, EP=8`.
   experimental rather than general PCP support for every model.
 - KV-cache capacity, `max_model_len`, and scheduler limits must be sized for
   the target context length and concurrency.
-- Separate MTP memory-allocation changes, FP8 PCP compressor experiments, and
-  benchmark-specific settings are not part of this branch.
+- Separate MTP memory-allocation changes and benchmark-specific settings are
+  not part of this branch.
 
 The branch is based on commit
 `26638aef96a8567b1d4a17d36098f296ad3fd38f` from the experimental weight
