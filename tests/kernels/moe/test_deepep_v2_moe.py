@@ -6,6 +6,7 @@ Compares against a pure-PyTorch reference MoE implementation.
 """
 
 import dataclasses
+from typing import Any
 
 import pytest
 import torch.distributed
@@ -35,6 +36,72 @@ requires_deep_ep_v2 = pytest.mark.skipif(
     not has_deep_ep_v2(),
     reason="Requires DeepEP v2 (ElasticBuffer)",
 )
+
+
+@requires_deep_ep_v2
+def test_deepep_v2_async_combine_waits_in_receiver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm.model_executor.layers.fused_moe.prepare_finalize.deepep_v2 as epv2
+
+    class FakeEvent:
+        def __init__(self) -> None:
+            self.event = object()
+            self.wait_count = 0
+
+        def current_stream_wait(self) -> None:
+            self.wait_count += 1
+
+    class FakeBuffer:
+        def __init__(self) -> None:
+            self.kwargs: dict[str, Any] | None = None
+            self.event = FakeEvent()
+
+        def combine(self, **kwargs):
+            self.kwargs = kwargs
+            return torch.full_like(kwargs["x"], 3), None, self.event
+
+    class IdentityReduce:
+        @staticmethod
+        def apply(**kwargs):
+            return kwargs["fused_expert_output"]
+
+    monkeypatch.setattr(epv2, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setenv("VLLM_DEEPEP_V2_COMBINE_NUM_SMS", "20")
+
+    buffer = FakeBuffer()
+    prepare_finalize = epv2.DeepEPV2PrepareAndFinalize(
+        buffer=buffer,  # type: ignore[arg-type]
+        num_dispatchers=2,
+        dp_size=2,
+        rank_expert_offset=0,
+        num_experts=8,
+        num_topk=1,
+    )
+    prepare_finalize.handles[0] = object()  # type: ignore[assignment]
+
+    output = torch.zeros((2, 4), dtype=torch.bfloat16)
+    expert_output = torch.ones_like(output)
+    receiver = prepare_finalize.finalize_async(
+        output=output,
+        fused_expert_output=expert_output,
+        topk_weights=torch.ones((2, 1), dtype=torch.float32),
+        topk_ids=torch.zeros((2, 1), dtype=torch.int64),
+        apply_router_weight_on_input=False,
+        weight_and_reduce_impl=IdentityReduce(),  # type: ignore[arg-type]
+    )
+
+    assert buffer.kwargs is not None
+    assert buffer.kwargs["num_sms"] == 20
+    assert buffer.kwargs["async_with_compute_stream"] is True
+    assert buffer.kwargs["allocate_on_comm_stream"] is True
+    assert buffer.event.wait_count == 0
+    torch.testing.assert_close(output, torch.zeros_like(output))
+
+    receiver()
+
+    assert buffer.event.wait_count == 1
+    torch.testing.assert_close(output, torch.full_like(output, 3))
 
 
 def assert_fp8_close(actual: torch.Tensor, expected: torch.Tensor) -> None:

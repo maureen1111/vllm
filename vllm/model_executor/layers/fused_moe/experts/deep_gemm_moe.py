@@ -410,6 +410,8 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
     def __init__(self, moe_config: FusedMoEConfig, quant_config: FusedMoEQuantConfig):
         super().__init__(moe_config=moe_config, quant_config=quant_config)
         assert quant_config.weight_quant_dtype == "mxfp4"
+        self.mxfp8 = quant_config.quant_dtype == "mxfp8"
+        self._act_block_k = 32 if self.mxfp8 else self._ACT_BLOCK_K
         assert not quant_config.per_act_token_quant
         assert not quant_config.per_out_ch_quant
 
@@ -439,6 +441,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
     ) -> bool:
         SUPPORTED_W_A = [
             (kMxfp4Static, kFp8Dynamic128Sym),
+            (kMxfp4Static, kMxfp8Dynamic),
         ]
         return (weight_key, activation_key) in SUPPORTED_W_A
 
@@ -482,7 +485,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
     def _act_mul_quant(
         self, input: torch.Tensor, output: torch.Tensor, activation: MoEActivation
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        block_k = self._ACT_BLOCK_K
+        block_k = self._act_block_k
         scale_fmt = DeepGemmQuantScaleFMT.from_oracle()
 
         M_sum, N = input.size()
@@ -566,12 +569,17 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
             expert_map=expert_map,
             expert_tokens_meta=expert_tokens_meta,
             aq_out=a1q_perm,
+            block_size=self._act_block_k if self.mxfp8 else None,
         )
         assert a1q.size(0) == M_sum
 
         # Cap DG's BLOCK_M heuristic at the workspace's per-expert alignment;
         # see DeepGemmExperts.apply for rationale.
         with mk_alignment_scope(align_used):
+            gemm_kwargs = {
+                "recipe_a": (1, self._act_block_k),
+                "recipe_b": (1, self._WEIGHT_BLOCK_K),
+            }
             # FC1: FP8 activations x FP4 weights
             # DeepGEMM 2.4.2 requires FP4-packed weights as int8 (kPackedFP4).
             mm1_out = _resize_cache(workspace2, (M_sum, N))
@@ -580,8 +588,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
                 (w1.view(torch.int8), self.w1_scale),
                 mm1_out,
                 expert_ids,
-                recipe_a=(1, self._ACT_BLOCK_K),
-                recipe_b=(1, self._WEIGHT_BLOCK_K),
+                **gemm_kwargs,
             )
 
             # SwiGLU activation + FP8 requant
@@ -600,8 +607,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
                 (w2.view(torch.int8), self.w2_scale),
                 mm2_out,
                 expert_ids,
-                recipe_a=(1, self._ACT_BLOCK_K),
-                recipe_b=(1, self._WEIGHT_BLOCK_K),
+                **gemm_kwargs,
             )
 
         if apply_router_weight_on_input:

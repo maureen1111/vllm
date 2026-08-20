@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Literal, Union
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config import get_current_vllm_config
 from vllm.config.kernel import MoEBackend
@@ -31,6 +32,7 @@ from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
     OCP_MX_BLOCK_SIZE,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    GroupShape,
     QuantKey,
     kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
@@ -352,6 +354,8 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
 def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
     """Map backend to its activation key (FP8, MXFP8, or None for BF16)."""
     if backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
+        if envs.VLLM_DEEPEP_V2_MXFP8_DISPATCH:
+            return kMxfp8Dynamic
         return kFp8Dynamic128Sym
     if backend in (
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
@@ -1581,9 +1585,17 @@ def make_mxfp4_moe_quant_config(
 ) -> FusedMoEQuantConfig | None:
     """Create a FusedMoEQuantConfig for the given MXFP4 backend."""
     if mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
-        from vllm.model_executor.layers.quantization.utils.quant_utils import (
-            GroupShape,
-        )
+        if envs.VLLM_DEEPEP_V2_MXFP8_DISPATCH:
+            return FusedMoEQuantConfig(
+                _a1=FusedMoEQuantDesc("mxfp8", GroupShape(1, 32)),
+                _a2=FusedMoEQuantDesc("mxfp8", GroupShape(1, 32)),
+                _w1=FusedMoEQuantDesc("mxfp4", None, w1_scale, None, None, w1_bias),
+                _w2=FusedMoEQuantDesc("mxfp4", None, w2_scale, None, None, w2_bias),
+                gemm1_alpha=gemm1_alpha,
+                gemm1_beta=gemm1_beta,
+                gemm1_clamp_limit=swiglu_limit,
+                is_scale_swizzled=False,
+            )
 
         # DeepGEMM FP4 uses FP8 per-token-group activation quantization
         # with block 128, matching the FP8 DeepGEMM path.

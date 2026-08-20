@@ -219,11 +219,18 @@ def maybe_make_prepare_finalize(
     elif moe.use_deepep_v2_kernels:
         assert moe.dp_size == all2all_manager.dp_world_size
 
-        use_fp8_dispatch = (
+        use_mxfp8_dispatch = (
+            quant_config is not None and quant_config.quant_dtype == "mxfp8"
+        )
+        use_fp8_dispatch = use_mxfp8_dispatch or (
             quant_config is not None
             and quant_config.quant_dtype == current_platform.fp8_dtype()
             and quant_config.is_block_quantized
         )
+        if use_mxfp8_dispatch:
+            logger.info_once(
+                "DeepEP v2 is dispatching MXFP8 activations with packed UE8M0 scales."
+            )
         all_to_all_args = dict(
             num_max_tokens_per_rank=moe.max_num_tokens,
             hidden=moe.hidden_dim,
@@ -243,6 +250,7 @@ def maybe_make_prepare_finalize(
             num_experts=moe.num_experts,
             num_topk=moe.experts_per_token,
             use_fp8_dispatch=use_fp8_dispatch,
+            use_mxfp8_dispatch=use_mxfp8_dispatch,
             use_cudagraph=use_cudagraph,
         )
 

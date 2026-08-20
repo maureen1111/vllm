@@ -169,6 +169,7 @@ if TYPE_CHECKING:
     VLLM_USE_BREAKABLE_CUDAGRAPH: bool = False
     VLLM_DP_MASTER_IP: str = ""
     VLLM_DP_MASTER_PORT: int = 0
+    VLLM_DP_FINISH_SYNC_INTERVAL: int = 32
     VLLM_RANDOMIZE_DP_DUMMY_INPUTS: bool = False
     VLLM_RAY_DP_PACK_STRATEGY: Literal["strict", "fill", "span"] = "strict"
     VLLM_RAY_DP_PLACEMENT_NODE_IPS: str = ""
@@ -260,6 +261,8 @@ if TYPE_CHECKING:
     VLLM_DEEPEP_V2_ALLOW_HYBRID_MODE: bool = True
     VLLM_DEEPEP_V2_PREFER_OVERLAP: bool = False
     VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION: bool = False
+    VLLM_DEEPEP_V2_MXFP8_DISPATCH: bool = False
+    VLLM_DEEPEP_V2_COMBINE_NUM_SMS: int = 0
     VLLM_DBO_COMM_SMS: int = 20
     VLLM_PATTERN_MATCH_DEBUG: str | None = None
     VLLM_DEBUG_DUMP_PATH: str | None = None
@@ -1395,6 +1398,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DP_MASTER_IP": lambda: os.getenv("VLLM_DP_MASTER_IP", "127.0.0.1"),
     # Port of the master node in the data parallel setting
     "VLLM_DP_MASTER_PORT": lambda: int(os.getenv("VLLM_DP_MASTER_PORT", "0")),
+    # Number of engine steps between global DP completion checks.
+    "VLLM_DP_FINISH_SYNC_INTERVAL": lambda: int(
+        os.getenv("VLLM_DP_FINISH_SYNC_INTERVAL", "32")
+    ),
     # Randomize inputs during dummy runs when using Data Parallel
     "VLLM_RANDOMIZE_DP_DUMMY_INPUTS": lambda: (
         os.environ.get("VLLM_RANDOMIZE_DP_DUMMY_INPUTS", "0") == "1"
@@ -1858,6 +1865,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # DeepEP v2: trade precision for transfer size in combine
     "VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION": lambda: bool(
         int(os.getenv("VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION", "0"))
+    ),
+    # DeepEP v2: dispatch MXFP8 activations with UE8M0 per-32-element scales.
+    "VLLM_DEEPEP_V2_MXFP8_DISPATCH": lambda: bool(
+        int(os.getenv("VLLM_DEEPEP_V2_MXFP8_DISPATCH", "0"))
+    ),
+    # Number of SMs assigned to the DeepEP v2 combine kernel.
+    "VLLM_DEEPEP_V2_COMBINE_NUM_SMS": lambda: int(
+        os.getenv("VLLM_DEEPEP_V2_COMBINE_NUM_SMS", "0")
     ),
     # The number of SMs/CUs to allocate for communication kernels when
     # running DBO; the rest will be allocated to compute.

@@ -28,7 +28,11 @@ from vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache import (
     _fused_kv_compress_norm_rope_insert_indexer_mxfp4_attn,
     _launch_two_stage_sparse_attn_compressor,
 )
-from vllm.models.deepseek_v4.compressor import _get_c128_boundary
+from vllm.models.deepseek_v4.compressor import (
+    _dequantize_pcp_compressor_state_fp8,
+    _get_c128_boundary,
+    _quantize_pcp_compressor_state_fp8,
+)
 from vllm.platforms import current_platform
 
 from .test_fused_indexer_q_rope_quant import quantize_to_mxfp4
@@ -77,6 +81,38 @@ def test_get_c128_boundary(starts, query_start_loc, expected):
         query_start_loc_cpu=torch.tensor(query_start_loc),
     )
     assert _get_c128_boundary(metadata) is expected
+
+
+def test_pcp_compressor_fp8_roundtrip():
+    state = torch.tensor(
+        [
+            [0.0, 1.0, -3.0, 16.0, -48.0, 128.0, -448.0],
+            [0.0, 0.5, -1.5, 6.0, -12.0, 24.0, -36.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+        device="cuda",
+    )
+
+    packed, scale = _quantize_pcp_compressor_state_fp8(state)
+    restored = _dequantize_pcp_compressor_state_fp8(packed, scale)
+
+    assert packed.dtype == torch.uint8
+    assert packed.shape == state.shape
+    assert scale.shape == (state.shape[0], 1)
+    assert scale[-1].item() == 1.0
+    assert torch.count_nonzero(restored[-1]).item() == 0
+
+    # E4M3 has a maximum normalized spacing of 32, so round-to-nearest error
+    # is bounded by 16 units in the scaled domain.
+    error = (restored - state).abs()
+    assert torch.all(error <= 16.01 * scale)
+
+    fp8_payload_bytes = packed.numel() + scale.numel() * scale.element_size()
+    bf16_payload_bytes = (
+        state.numel() * torch.empty((), dtype=torch.bfloat16).element_size()
+    )
+    assert fp8_payload_bytes < bf16_payload_bytes
 
 
 # ── Test A: DeepseekV4 Attention path ──────────────────────────────────────────────

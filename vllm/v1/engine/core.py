@@ -1938,6 +1938,12 @@ class DPEngineCoreProc(EngineCoreProc):
         # Counts forward-passes of the model so that we can synchronize
         # finished with DP peers every N steps.
         self.step_counter = 0
+        self.finish_sync_interval = envs.VLLM_DP_FINISH_SYNC_INTERVAL
+        if self.finish_sync_interval < 1:
+            raise ValueError(
+                "VLLM_DP_FINISH_SYNC_INTERVAL must be at least 1, got "
+                f"{self.finish_sync_interval}"
+            )
         self.current_wave = 0
 
         # Two-phase pause protocol state. When pending_pause is True, the
@@ -2168,9 +2174,11 @@ class DPEngineCoreProc(EngineCoreProc):
         raise SystemExit
 
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
-        # Optimization - only perform finish-sync all-reduce every 32 steps.
+        # Avoid a collective on every short model step by default. Workloads
+        # with expensive dummy forwards can set the interval to 1 so an idle
+        # DP wave is detected before another tail dummy is launched.
         self.step_counter += 1
-        if self.step_counter % 32 != 0:
+        if self.step_counter % self.finish_sync_interval != 0:
             return True
 
         has_unfinished, pause_consensus = ParallelConfig.sync_dp_state(

@@ -49,6 +49,28 @@ def test_p2p_side_channel_defaults_and_override(monkeypatch: pytest.MonkeyPatch)
     assert envs.VLLM_P2P_SIDE_CHANNEL_PORT == 5799
 
 
+def test_deepep_v2_runtime_envs(monkeypatch: pytest.MonkeyPatch):
+    names = (
+        "VLLM_DP_FINISH_SYNC_INTERVAL",
+        "VLLM_DEEPEP_V2_MXFP8_DISPATCH",
+        "VLLM_DEEPEP_V2_COMBINE_NUM_SMS",
+    )
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+
+    assert envs.VLLM_DP_FINISH_SYNC_INTERVAL == 32
+    assert envs.VLLM_DEEPEP_V2_MXFP8_DISPATCH is False
+    assert envs.VLLM_DEEPEP_V2_COMBINE_NUM_SMS == 0
+
+    monkeypatch.setenv("VLLM_DP_FINISH_SYNC_INTERVAL", "1")
+    monkeypatch.setenv("VLLM_DEEPEP_V2_MXFP8_DISPATCH", "1")
+    monkeypatch.setenv("VLLM_DEEPEP_V2_COMBINE_NUM_SMS", "20")
+
+    assert envs.VLLM_DP_FINISH_SYNC_INTERVAL == 1
+    assert envs.VLLM_DEEPEP_V2_MXFP8_DISPATCH is True
+    assert envs.VLLM_DEEPEP_V2_COMBINE_NUM_SMS == 20
+
+
 def test_getattr_with_cache(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("VLLM_HOST_IP", "1.1.1.1")
     monkeypatch.setenv("VLLM_PORT", "1234")

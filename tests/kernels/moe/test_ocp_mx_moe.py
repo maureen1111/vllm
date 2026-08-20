@@ -1560,6 +1560,29 @@ def test_mxfp4_emulation_rounds_up_to_block_size(
     assert rounded_intermediate % OCP_MX_BLOCK_SIZE == 0
 
 
+def test_deepgemm_mxfp4_uses_mxfp8_dispatch_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        make_mxfp4_moe_quant_config,
+    )
+
+    monkeypatch.setenv("VLLM_DEEPEP_V2_MXFP8_DISPATCH", "1")
+    weight_scale = torch.ones(1)
+    quant_config = make_mxfp4_moe_quant_config(
+        mxfp4_backend=Mxfp4MoeBackend.DEEPGEMM_MXFP4,
+        w1_scale=weight_scale,
+        w2_scale=weight_scale,
+    )
+
+    assert quant_config is not None
+    assert quant_config.quant_dtype == "mxfp8"
+    assert quant_config.block_shape == [1, 32]
+    assert quant_config.weight_quant_dtype == "mxfp4"
+    assert quant_config.is_scale_swizzled is False
+
+
 def test_select_mxfp4_moe_backend_raises_with_unsupported_reasons(
     monkeypatch: pytest.MonkeyPatch,
 ):

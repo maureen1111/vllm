@@ -5,6 +5,7 @@ from collections.abc import Callable
 import deep_ep
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
@@ -42,8 +43,9 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         use cudagraphs anyway
       - Provides expert_tokens_meta for efficient batched expert kernels
 
-    Both modes use async_with_compute_stream=False (synchronous from
-    caller's perspective). The ElasticBuffer handles comm internally.
+    Dispatch is consumed through a receiver callback. Combine can also return
+    asynchronously so shared-expert compute runs before the receiver waits for
+    the communication event and publishes the routed-expert output.
     """
 
     @staticmethod
@@ -65,6 +67,7 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         num_experts: int,
         num_topk: int,
         use_fp8_dispatch: bool = False,
+        use_mxfp8_dispatch: bool = False,
         use_cudagraph: bool = False,
     ):
         super().__init__()
@@ -76,6 +79,9 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.num_topk = num_topk
         self.use_fp8_dispatch = use_fp8_dispatch
         self.use_cudagraph = use_cudagraph
+        self.use_mxfp8_dispatch = use_mxfp8_dispatch
+        if use_mxfp8_dispatch and not use_fp8_dispatch:
+            raise ValueError("MXFP8 dispatch requires FP8 dispatch to be enabled")
 
         # DBO microbatching: one handle slot per micro-batch.
         self.handles: list[deep_ep.EPHandle | None] = [None, None]
@@ -162,7 +168,6 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         return lambda: self._receiver(
             event,
-            has_scales,
             recv_x,
             recv_topk_idx,
             num_experts,
@@ -177,7 +182,6 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def _receiver(
         self,
         event: deep_ep.EventOverlap,
-        has_scales: bool,
         recv_x: tuple[torch.Tensor, torch.Tensor] | torch.Tensor,
         recv_topk_idx: torch.Tensor | None,
         num_experts: int,
@@ -193,6 +197,11 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         if isinstance(recv_x, tuple):
             expert_x, expert_x_scale = recv_x
+            if self.use_mxfp8_dispatch:
+                # DeepEP transports UE8M0 scales packed as int32. Restore the
+                # uint8 view expected by MXFP8 expert kernels without changing
+                # the underlying bits.
+                expert_x_scale = expert_x_scale.view(torch.uint8)
         else:
             expert_x, expert_x_scale = recv_x, None
 
@@ -289,7 +298,24 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             a1 = a1 * topk_weights.to(a1.dtype)
 
-        if quant_config.is_block_quantized and not defer_input_quant:
+        if self.use_mxfp8_dispatch and not defer_input_quant:
+            a1q, a1q_scale = moe_kernel_quantize_input(
+                a1,
+                None,
+                quant_dtype="mxfp8",
+                per_act_token_quant=False,
+                block_shape=[1, 32],
+                is_scale_swizzled=False,
+            )
+            assert a1q_scale is not None
+            if a1q_scale.shape[-1] % 4 != 0:
+                raise ValueError(
+                    "DeepEP v2 MXFP8 dispatch requires the scale dimension "
+                    f"to be divisible by 4, got {a1q_scale.shape[-1]}"
+                )
+            a1q_scale = a1q_scale.contiguous().view(torch.int32)
+            a1_post_scale = None
+        elif quant_config.is_block_quantized and not defer_input_quant:
             a1q, a1q_scale = moe_kernel_quantize_input(
                 a1,
                 quant_config.a1_scale,
@@ -378,8 +404,19 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             x=fused_expert_output,
             handle=handle,
             topk_weights=None,
-            async_with_compute_stream=False,
+            num_sms=envs.VLLM_DEEPEP_V2_COMBINE_NUM_SMS,
+            async_with_compute_stream=do_async,
+            allocate_on_comm_stream=do_async,
         )
+
+        if do_async:
+
+            def receiver():
+                if event.event is not None:
+                    event.current_stream_wait()
+                output.copy_(combined_x, non_blocking=True)
+
+            return receiver
 
         output.copy_(combined_x, non_blocking=True)
         return None
@@ -393,16 +430,17 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         apply_router_weight_on_input: bool,
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
     ) -> Callable:
-        self._finalize(
+        receiver = self._finalize(
             output,
             fused_expert_output,
             topk_weights,
             topk_ids,
             apply_router_weight_on_input,
             weight_and_reduce_impl,
-            False,
+            True,
         )
-        return lambda: None
+        assert receiver is not None
+        return receiver
 
     def finalize(
         self,
